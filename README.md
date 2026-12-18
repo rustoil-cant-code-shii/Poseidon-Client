@@ -6,8 +6,7 @@ Poseidon Client is a Linux desktop launcher and local Roblox configuration manag
 
 - Blue Glass desktop interface and page navigation
 - FastFlags editor that reads and writes the runtime's own `fflags.json` (Mocktail), with the file auto-detected or set in Settings
-- Runtime executable path and launch-argument settings
-- Runtime process launch using the configured executable
+- Automatic Mocktail detection (Flathub or `PATH`) and one-click launch, with an optional custom executable and launch arguments
 - Linux RAM usage display using `/proc/meminfo`
 - Local settings persistence
 
@@ -68,9 +67,20 @@ Roblox only honors FastFlags on its allowlist and silently ignores the rest, so 
 
 ## Runtime setup
 
-Open Runtime Manager or Settings and enter the path to a compatible runtime executable you have obtained from its official project source. Save settings, then use Launch Runtime.
+Nothing to configure: on startup Poseidon looks for Mocktail and launches it for you.
 
-For the Flathub build of Mocktail, set the executable to `flatpak` and the launch arguments to `run space.bigrat.mocktail`.
+1. Mocktail from Flathub (`space.bigrat.mocktail`), found with `flatpak info`
+2. A `mocktail` executable on your `PATH`
+
+If neither is found, install it and press **Re-detect** in Runtime Manager:
+
+```fish
+flatpak install flathub space.bigrat.mocktail
+```
+
+To run something else, enter a custom executable in Runtime Manager or Settings. A custom path always wins over auto-detection. Launch arguments are added after the command in both cases.
+
+Poseidon never downloads or installs software itself, and it does not verify or sandbox what it launches.
 
 The launch action starts the executable path you configured. It does not install, verify, or sandbox third-party software.
 

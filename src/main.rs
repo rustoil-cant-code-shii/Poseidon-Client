@@ -154,6 +154,8 @@ struct Poseidon {
     flags: Vec<Flag>,
     /// The resolved fflags.json path currently in use.
     flags_path: PathBuf,
+    /// Mocktail as found on this machine, if any.
+    detected: Option<LaunchSpec>,
     flag_key: String,
     flag_value: String,
     runtime_path: String,
@@ -175,6 +177,7 @@ enum Message {
     FlagsPathChanged(String),
     SaveSettings,
     LaunchRuntime,
+    RedetectRuntime,
     RefreshSystem,
     ReloadFlags,
 }
@@ -199,6 +202,7 @@ impl Poseidon {
             config,
             flags,
             flags_path,
+            detected: detect_runtime(),
             flag_key: String::new(),
             flag_value: String::new(),
             runtime_path,
@@ -206,6 +210,17 @@ impl Poseidon {
             flags_path_input,
             status,
             memory_status,
+        }
+    }
+
+    /// Short description of what "Launch" will run, for the UI.
+    fn runtime_label(&self) -> String {
+        if !self.runtime_path.trim().is_empty() {
+            "Custom path".into()
+        } else if let Some(spec) = &self.detected {
+            spec.label.clone()
+        } else {
+            "Mocktail not found".into()
         }
     }
 }
@@ -267,6 +282,93 @@ fn resolve_flags_path(config: &AppConfig) -> PathBuf {
     }
 
     native
+}
+
+// ─────────────────────────────────────────────────────────────
+// RUNTIME DETECTION
+// ─────────────────────────────────────────────────────────────
+
+/// A fully worked-out command to start the runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchSpec {
+    program: String,
+    args: Vec<String>,
+    label: String,
+}
+
+/// Returns the first executable file called `name` in the given directories.
+fn find_in_path(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    dirs.into_iter().map(|dir| dir.join(name)).find(|candidate| {
+        fs::metadata(candidate)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    })
+}
+
+/// True if Mocktail is installed from Flathub (user or system install).
+fn flatpak_has_mocktail() -> bool {
+    use std::process::Stdio;
+
+    Command::new("flatpak")
+        .args(["info", MOCKTAIL_FLATPAK_ID])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Looks for an installed Mocktail: the Flathub build first, then a
+/// `mocktail` executable on PATH (DEB/RPM/AppImage installs).
+fn detect_runtime() -> Option<LaunchSpec> {
+    if flatpak_has_mocktail() {
+        return Some(LaunchSpec {
+            program: "flatpak".into(),
+            args: vec!["run".into(), MOCKTAIL_FLATPAK_ID.into()],
+            label: "Mocktail (Flatpak)".into(),
+        });
+    }
+
+    let path_var = std::env::var_os("PATH")?;
+    let binary = find_in_path("mocktail", std::env::split_paths(&path_var))?;
+
+    Some(LaunchSpec {
+        program: binary.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        label: "Mocktail".into(),
+    })
+}
+
+/// Decides what to run: a path typed in Settings wins, otherwise whatever
+/// was auto-detected. Launch arguments from the UI are appended either way.
+fn build_launch(
+    runtime_path: &str,
+    launch_args: &str,
+    detected: Option<&LaunchSpec>,
+) -> Result<LaunchSpec, String> {
+    let extra: Vec<String> = launch_args.split_whitespace().map(String::from).collect();
+    let custom = runtime_path.trim();
+
+    if !custom.is_empty() {
+        return Ok(LaunchSpec {
+            program: custom.to_string(),
+            args: extra,
+            label: "custom runtime".into(),
+        });
+    }
+
+    match detected {
+        Some(spec) => {
+            let mut spec = spec.clone();
+            spec.args.extend(extra);
+            Ok(spec)
+        }
+        None => Err(format!(
+            "Mocktail wasn't found. Install it with: flatpak install flathub {MOCKTAIL_FLATPAK_ID}  (then press Re-detect)"
+        )),
+    }
 }
 
 /// Turns the text typed in the UI into a typed JSON value:
@@ -516,19 +618,39 @@ fn update(state: &mut Poseidon, message: Message) {
         }
 
         Message::LaunchRuntime => {
-            let executable = state.runtime_path.trim();
+            let spec = match build_launch(
+                &state.runtime_path,
+                &state.launch_args,
+                state.detected.as_ref(),
+            ) {
+                Ok(spec) => spec,
+                Err(e) => {
+                    state.status = e;
+                    return;
+                }
+            };
 
-            if executable.is_empty() {
-                state.status = "Set the runtime executable path in Settings first.".into();
-                return;
-            }
+            state.status = match Command::new(&spec.program).args(&spec.args).spawn() {
+                Ok(mut child) => {
+                    // Reap the process when it exits so it doesn't linger as a zombie.
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    format!("Launching {}...", spec.label)
+                }
+                Err(e) => format!("Launch failed ({}): {e}", spec.program),
+            };
+        }
 
-            let args: Vec<&str> = state.launch_args.split_whitespace().collect();
+        Message::RedetectRuntime => {
+            state.detected = detect_runtime();
 
-            match Command::new(executable).args(args).spawn() {
-                Ok(_) => state.status = "Runtime process started.".into(),
-                Err(e) => state.status = format!("Launch failed: {e}"),
-            }
+            state.status = match &state.detected {
+                Some(spec) => format!("Found {}.", spec.label),
+                None => format!(
+                    "Mocktail wasn't found. Install it with: flatpak install flathub {MOCKTAIL_FLATPAK_ID}"
+                ),
+            };
         }
 
         Message::RefreshSystem => {
@@ -795,12 +917,8 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
                         text("ENVIRONMENT").size(10).color(MUTED),
                         glass_card(
                             "RUNTIME",
-                            if state.runtime_path.is_empty() {
-                                "Not configured"
-                            } else {
-                                "Configured"
-                            },
-                            "Executable configuration",
+                            state.runtime_label(),
+                            "Found automatically",
                         ),
                     ]
                     .spacing(10)
@@ -1110,17 +1228,46 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
         Page::Runtime => column![
             section_heading(
                 "Runtime Manager",
-                "Configure and launch an installed compatible runtime.",
+                "Poseidon finds Mocktail on its own and launches it.",
             ),
 
             container(
                 column![
-                    text("EXECUTABLE LOCATION")
+                    text("DETECTED RUNTIME")
+                    .size(10)
+                    .color(CYAN),
+
+                      text(state.runtime_label())
+                      .size(20)
+                      .color(WHITE),
+
+                      row![
+                          primary_button(
+                              "Launch",
+                              Message::LaunchRuntime,
+                          ),
+
+                          action_button(
+                              "Re-detect",
+                              Message::RedetectRuntime,
+                          ),
+                      ]
+                      .spacing(11),
+                ]
+                .spacing(11),
+            )
+            .padding(22)
+            .width(Length::Fill)
+            .style(glass_style),
+
+            container(
+                column![
+                    text("CUSTOM EXECUTABLE (OPTIONAL)")
                     .size(10)
                     .color(CYAN),
 
                       text_input(
-                          "/path/to/runtime executable",
+                          "Leave empty to use the detected Mocktail",
                           &state.runtime_path,
                       )
                       .on_input(Message::RuntimePathChanged)
@@ -1137,18 +1284,10 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
                       .on_input(Message::LaunchArgsChanged)
                       .padding(13),
 
-                      row![
-                          primary_button(
-                              "Save configuration",
-                              Message::SaveSettings,
-                          ),
-
-                          action_button(
-                              "Launch runtime",
-                              Message::LaunchRuntime,
-                          ),
-                      ]
-                      .spacing(11),
+                      primary_button(
+                          "Save configuration",
+                          Message::SaveSettings,
+                      ),
                 ]
                 .spacing(13),
             )
@@ -1162,12 +1301,12 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
                     .size(10)
                     .color(CYAN),
 
-                      text("Manual runtime configuration")
+                      text("Automatic by default")
                       .size(17)
                       .color(WHITE),
 
                       text(
-                          "Poseidon launches the executable path you provide. It does not automatically download third-party binaries. Only run software from sources you trust."
+                          "Poseidon looks for Mocktail from Flathub (space.bigrat.mocktail), then for a `mocktail` program on your PATH. Set a custom executable only to run something else. Poseidon does not download or install anything: if Mocktail is missing, install it from Flathub and press Re-detect."
                       )
                       .size(12)
                       .color(MUTED),
@@ -1193,12 +1332,12 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
 
             container(
                 column![
-                    text("RUNTIME EXECUTABLE")
+                    text("CUSTOM RUNTIME EXECUTABLE (OPTIONAL)")
                     .size(10)
                     .color(CYAN),
 
                       text_input(
-                          "/path/to/runtime executable",
+                          "Leave empty to use the detected Mocktail",
                           &state.runtime_path,
                       )
                       .on_input(Message::RuntimePathChanged)
@@ -1387,6 +1526,58 @@ mod tests {
         let backup = fs::read_to_string(path.with_extension("json.bak")).unwrap();
         assert_eq!(backup, "{ not json");
         assert_eq!(load_flags(&path).unwrap().len(), 1);
+    }
+
+    fn flatpak_spec() -> LaunchSpec {
+        LaunchSpec {
+            program: "flatpak".into(),
+            args: vec!["run".into(), MOCKTAIL_FLATPAK_ID.into()],
+            label: "Mocktail (Flatpak)".into(),
+        }
+    }
+
+    #[test]
+    fn find_in_path_only_returns_executables() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("poseidon-test-{}-path", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let plain = dir.join("mocktail");
+        fs::write(&plain, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Present but not executable: not a match.
+        assert_eq!(find_in_path("mocktail", [dir.clone()]), None);
+
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_in_path("mocktail", [dir.clone()]), Some(plain));
+
+        assert_eq!(find_in_path("not-there", [dir]), None);
+    }
+
+    #[test]
+    fn detected_runtime_is_used_with_extra_args_appended() {
+        let spec = build_launch("", "--foo  --bar", Some(&flatpak_spec())).unwrap();
+
+        assert_eq!(spec.program, "flatpak");
+        assert_eq!(spec.args, ["run", MOCKTAIL_FLATPAK_ID, "--foo", "--bar"]);
+    }
+
+    #[test]
+    fn custom_executable_overrides_detection() {
+        let spec = build_launch("  /opt/mocktail/bin/mocktail ", "", Some(&flatpak_spec())).unwrap();
+
+        assert_eq!(spec.program, "/opt/mocktail/bin/mocktail");
+        assert!(spec.args.is_empty());
+    }
+
+    #[test]
+    fn nothing_found_tells_the_user_how_to_install() {
+        let err = build_launch("   ", "", None).unwrap_err();
+
+        assert!(err.contains("flatpak install flathub space.bigrat.mocktail"));
     }
 
     #[test]
