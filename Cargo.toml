@@ -1,0 +1,11 @@
+[package]
+name = "poseidon-client"
+version = "0.2.0"
+edition = "2024"
+description = "Blue Glass Linux Roblox launcher and configuration manager"
+license = "MIT"
+
+[dependencies]
+iced = { version = "0.14", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
