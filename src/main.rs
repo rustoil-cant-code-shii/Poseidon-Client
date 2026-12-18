@@ -1,8 +1,9 @@
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Background, Color, Element, Length, Theme};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // ─────────────────────────────────────────────────────────────
@@ -129,13 +130,18 @@ impl Page {
 // ─────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 struct AppConfig {
     runtime_path: String,
-    flags: Vec<Flag>,
     launch_args: String,
+    /// Optional override for where the runtime's fflags.json lives.
+    /// Empty means "auto-detect" (see `resolve_flags_path`).
+    flags_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One FastFlag as shown in the UI. The value is kept as text and converted to
+/// a typed JSON value (bool / number / string) when written to disk.
+#[derive(Debug, Clone)]
 struct Flag {
     key: String,
     value: String,
@@ -144,10 +150,15 @@ struct Flag {
 struct Poseidon {
     page: Page,
     config: AppConfig,
+    /// FastFlags, mirrored from the runtime's fflags.json (the single source of truth).
+    flags: Vec<Flag>,
+    /// The resolved fflags.json path currently in use.
+    flags_path: PathBuf,
     flag_key: String,
     flag_value: String,
     runtime_path: String,
     launch_args: String,
+    flags_path_input: String,
     status: String,
     memory_status: String,
 }
@@ -161,11 +172,11 @@ enum Message {
     RemoveFlag(usize),
     RuntimePathChanged(String),
     LaunchArgsChanged(String),
+    FlagsPathChanged(String),
     SaveSettings,
     LaunchRuntime,
     RefreshSystem,
-    ExportFlags,
-    ImportFlags,
+    ReloadFlags,
 }
 
 impl Poseidon {
@@ -174,16 +185,26 @@ impl Poseidon {
 
         let runtime_path = config.runtime_path.clone();
         let launch_args = config.launch_args.clone();
+        let flags_path_input = config.flags_path.clone();
         let memory_status = memory_summary();
+
+        let flags_path = resolve_flags_path(&config);
+        let (flags, status) = match load_flags(&flags_path) {
+            Ok(flags) => (flags, "System initialized".to_string()),
+            Err(e) => (Vec::new(), format!("Could not read FastFlags: {e}")),
+        };
 
         Self {
             page: Page::Dashboard,
             config,
+            flags,
+            flags_path,
             flag_key: String::new(),
             flag_value: String::new(),
             runtime_path,
             launch_args,
-            status: "System initialized".into(),
+            flags_path_input,
+            status,
             memory_status,
         }
     }
@@ -193,20 +214,148 @@ impl Poseidon {
 // FILE STORAGE
 // ─────────────────────────────────────────────────────────────
 
-fn config_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+/// Flatpak app id of Mocktail on Flathub.
+const MOCKTAIL_FLATPAK_ID: &str = "space.bigrat.mocktail";
 
-    home.join(".config").join("poseidon-client")
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn xdg_config_home() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home_dir().map(|h| h.join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".config"))
+}
+
+fn config_dir() -> PathBuf {
+    xdg_config_home().join("poseidon-client")
 }
 
 fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
-fn flags_path() -> PathBuf {
-    config_dir().join("fastflags.json")
+/// Works out which fflags.json the runtime reads.
+///
+/// Order: the path set in Settings, then an existing native file
+/// (`~/.config/mocktail/fflags.json`), then an existing Flatpak file
+/// (`~/.var/app/space.bigrat.mocktail/config/mocktail/fflags.json`), then the
+/// Flatpak location if Mocktail's Flatpak data dir exists, else the native one.
+fn resolve_flags_path(config: &AppConfig) -> PathBuf {
+    let custom = config.flags_path.trim();
+    if !custom.is_empty() {
+        return PathBuf::from(custom);
+    }
+
+    let native = xdg_config_home().join("mocktail").join("fflags.json");
+    if native.exists() {
+        return native;
+    }
+
+    if let Some(home) = home_dir() {
+        let flatpak_root = home.join(".var").join("app").join(MOCKTAIL_FLATPAK_ID);
+        let flatpak = flatpak_root
+            .join("config")
+            .join("mocktail")
+            .join("fflags.json");
+
+        if flatpak.exists() || flatpak_root.exists() {
+            return flatpak;
+        }
+    }
+
+    native
+}
+
+/// Turns the text typed in the UI into a typed JSON value:
+/// `true`/`false` become booleans, numbers become numbers, anything else stays a string.
+fn parse_flag_value(raw: &str) -> Value {
+    let raw = raw.trim();
+
+    if raw.eq_ignore_ascii_case("true") {
+        return Value::Bool(true);
+    }
+    if raw.eq_ignore_ascii_case("false") {
+        return Value::Bool(false);
+    }
+    if let Ok(n) = raw.parse::<i64>() {
+        return Value::from(n);
+    }
+    if let Some(n) = raw
+        .parse::<f64>()
+        .ok()
+        .and_then(serde_json::Number::from_f64)
+    {
+        return Value::Number(n);
+    }
+
+    Value::String(raw.to_string())
+}
+
+fn flag_value_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Reads the runtime's fflags.json. A missing or empty file is just "no flags".
+fn load_flags(path: &Path) -> Result<Vec<Flag>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let map: Map<String, Value> = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "{} is not a JSON object of flag names and values ({e})",
+            path.display()
+        )
+    })?;
+
+    Ok(map
+        .iter()
+        .map(|(key, value)| Flag {
+            key: key.clone(),
+            value: flag_value_text(value),
+        })
+        .collect())
+}
+
+/// Writes the flags to the runtime's fflags.json as a flat JSON object.
+/// The write goes through a temp file so a crash can't leave half a file behind,
+/// and an existing file that isn't valid JSON is copied to `.bak` first.
+fn save_flags(path: &Path, flags: &[Flag]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+
+    if let Ok(existing) = fs::read_to_string(path) {
+        let unreadable = !existing.trim().is_empty()
+            && serde_json::from_str::<Map<String, Value>>(&existing).is_err();
+
+        if unreadable {
+            let _ = fs::write(path.with_extension("json.bak"), existing);
+        }
+    }
+
+    let map: Map<String, Value> = flags
+        .iter()
+        .map(|f| (f.key.clone(), parse_flag_value(&f.value)))
+        .collect();
+
+    let json = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn load_config() -> AppConfig {
@@ -222,14 +371,6 @@ fn save_config(config: &AppConfig) -> Result<(), String> {
     let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
 
     fs::write(config_path(), json).map_err(|e| e.to_string())
-}
-
-fn save_flags(config: &AppConfig) -> Result<(), String> {
-    fs::create_dir_all(config_dir()).map_err(|e| e.to_string())?;
-
-    let json = serde_json::to_string_pretty(&config.flags).map_err(|e| e.to_string())?;
-
-    fs::write(flags_path(), json).map_err(|e| e.to_string())
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -296,33 +437,43 @@ fn update(state: &mut Poseidon, message: Message) {
                 return;
             }
 
-            if state.config.flags.iter().any(|f| f.key == key) {
-                state.status = "That flag already exists.".into();
+            let value = state.flag_value.trim().to_string();
+
+            if value.is_empty() {
+                state.status = "Enter a value for the FastFlag.".into();
                 return;
             }
 
-            state.config.flags.push(Flag {
-                key,
-                value: state.flag_value.clone(),
-            });
+            // Adding a name that already exists updates its value instead.
+            let existing = state.flags.iter().position(|f| f.key == key);
+            let verb = match existing {
+                Some(index) => {
+                    state.flags[index].value = value;
+                    "updated"
+                }
+                None => {
+                    state.flags.push(Flag { key, value });
+                    "saved"
+                }
+            };
 
             state.flag_key.clear();
             state.flag_value.clear();
 
-            match save_flags(&state.config) {
-                Ok(()) => state.status = "FastFlag saved.".into(),
-                Err(e) => state.status = format!("Could not save flags: {e}"),
-            }
+            state.status = match save_flags(&state.flags_path, &state.flags) {
+                Ok(()) => format!("FastFlag {verb}. Restart the runtime to apply it."),
+                Err(e) => format!("Could not save FastFlags: {e}"),
+            };
         }
 
         Message::RemoveFlag(index) => {
-            if index < state.config.flags.len() {
-                state.config.flags.remove(index);
+            if index < state.flags.len() {
+                state.flags.remove(index);
 
-                match save_flags(&state.config) {
-                    Ok(()) => state.status = "FastFlag removed.".into(),
-                    Err(e) => state.status = format!("Could not save flags: {e}"),
-                }
+                state.status = match save_flags(&state.flags_path, &state.flags) {
+                    Ok(()) => "FastFlag removed. Restart the runtime to apply it.".into(),
+                    Err(e) => format!("Could not save FastFlags: {e}"),
+                };
             }
         }
 
@@ -334,15 +485,34 @@ fn update(state: &mut Poseidon, message: Message) {
             state.launch_args = value;
         }
 
+        Message::FlagsPathChanged(value) => {
+            state.flags_path_input = value;
+        }
+
         Message::SaveSettings => {
             state.config.runtime_path = state.runtime_path.trim().to_string();
 
             state.config.launch_args = state.launch_args.clone();
 
-            match save_config(&state.config) {
-                Ok(()) => state.status = "Settings saved.".into(),
-                Err(e) => state.status = format!("Could not save settings: {e}"),
-            }
+            state.config.flags_path = state.flags_path_input.trim().to_string();
+
+            // The flags file may have changed: re-resolve it and load what is there,
+            // so edits never get written over a different file's contents.
+            state.flags_path = resolve_flags_path(&state.config);
+
+            state.status = match save_config(&state.config) {
+                Err(e) => format!("Could not save settings: {e}"),
+                Ok(()) => match load_flags(&state.flags_path) {
+                    Ok(flags) => {
+                        state.flags = flags;
+                        "Settings saved.".into()
+                    }
+                    Err(e) => {
+                        state.flags.clear();
+                        format!("Settings saved, but the FastFlags file could not be read: {e}")
+                    }
+                },
+            };
         }
 
         Message::LaunchRuntime => {
@@ -366,40 +536,13 @@ fn update(state: &mut Poseidon, message: Message) {
             state.status = "System information refreshed.".into();
         }
 
-        Message::ExportFlags => {
-            let result = (|| -> Result<(), String> {
-                fs::create_dir_all(config_dir()).map_err(|e| e.to_string())?;
-
-                let json =
-                    serde_json::to_string_pretty(&state.config.flags).map_err(|e| e.to_string())?;
-
-                fs::write(flags_path(), json).map_err(|e| e.to_string())
-            })();
-
-            state.status = match result {
-                Ok(()) => {
-                    format!("Flags exported to {}", flags_path().display())
-                }
-                Err(e) => format!("Export failed: {e}"),
-            };
-        }
-
-        Message::ImportFlags => {
-            let result = fs::read_to_string(flags_path())
-                .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str::<Vec<Flag>>(&s).map_err(|e| e.to_string()));
-
-            match result {
-                Ok(flags) => {
-                    state.config.flags = flags;
-
-                    state.status =
-                        format!("Loaded {} flags from local file.", state.config.flags.len());
-                }
-
-                Err(e) => state.status = format!("Import failed: {e}"),
+        Message::ReloadFlags => match load_flags(&state.flags_path) {
+            Ok(flags) => {
+                state.flags = flags;
+                state.status = format!("Loaded {} flags from disk.", state.flags.len());
             }
-        }
+            Err(e) => state.status = format!("Reload failed: {e}"),
+        },
     }
 }
 
@@ -678,7 +821,7 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
                         text("CONFIGURATION").size(10).color(MUTED),
                         glass_card(
                             "FASTFLAGS",
-                            format!("{} saved", state.config.flags.len()),
+                            format!("{} saved", state.flags.len()),
                                 "Locally stored entries",
                         ),
                     ]
@@ -749,7 +892,7 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
         Page::FastFlags => {
             let mut list = column![].spacing(9);
 
-            if state.config.flags.is_empty() {
+            if state.flags.is_empty() {
                 list = list.push(
                     container(
                         column![
@@ -768,7 +911,7 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
                 );
             } else {
                 for (index, flag) in
-                    state.config.flags.iter().enumerate()
+                    state.flags.iter().enumerate()
                     {
                         list = list.push(
                             container(
@@ -802,8 +945,30 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
             column![
                 section_heading(
                     "FastFlags",
-                    "Create and manage locally stored key/value entries.",
+                    "Edits are written straight to the runtime's fflags.json.",
                 ),
+
+                container(
+                    column![
+                        text("FLAGS FILE")
+                        .size(10)
+                        .color(CYAN),
+
+                          text(state.flags_path.display().to_string())
+                          .size(12)
+                          .color(WHITE),
+
+                          text(
+                              "Restart the runtime after changing flags. Roblox only honors flags on its allowlist and silently ignores the rest. true/false and numbers are saved as JSON booleans and numbers, anything else as text. Wrong path? Change it in Settings."
+                          )
+                          .size(11)
+                          .color(MUTED),
+                    ]
+                    .spacing(8),
+                )
+                .padding(19)
+                .width(Length::Fill)
+                .style(glass_style),
 
                 container(
                     column![
@@ -844,13 +1009,8 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
                     Space::new().width(Length::Fill),
 
                     action_button(
-                        "Reload",
-                        Message::ImportFlags,
-                    ),
-
-                    action_button(
-                        "Export JSON",
-                        Message::ExportFlags,
+                        "Reload from file",
+                        Message::ReloadFlags,
                     ),
                 ]
                 .align_y(iced::Alignment::Center),
@@ -1055,6 +1215,17 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
                       .on_input(Message::LaunchArgsChanged)
                       .padding(13),
 
+                      text("FASTFLAGS FILE (EMPTY = AUTO-DETECT)")
+                      .size(10)
+                      .color(CYAN),
+
+                      text_input(
+                          &state.flags_path.display().to_string(),
+                          &state.flags_path_input,
+                      )
+                      .on_input(Message::FlagsPathChanged)
+                      .padding(13),
+
                       primary_button(
                           "Save settings",
                           Message::SaveSettings,
@@ -1128,4 +1299,105 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
         .height(Length::Fill)
         .style(background_style)
         .into()
+}
+
+// ─────────────────────────────────────────────────────────────
+// TESTS
+// ─────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "poseidon-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("mocktail").join("fflags.json")
+    }
+
+    fn flag(key: &str, value: &str) -> Flag {
+        Flag {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn values_get_typed() {
+        assert_eq!(parse_flag_value("true"), Value::Bool(true));
+        assert_eq!(parse_flag_value(" False "), Value::Bool(false));
+        assert_eq!(parse_flag_value("144"), Value::from(144));
+        assert_eq!(parse_flag_value("-4"), Value::from(-4));
+        assert_eq!(parse_flag_value("0.5"), Value::from(0.5));
+        assert_eq!(parse_flag_value("Voxel"), Value::String("Voxel".into()));
+        assert_eq!(parse_flag_value("NaN"), Value::String("NaN".into()));
+    }
+
+    #[test]
+    fn missing_file_means_no_flags() {
+        let path = temp_file("missing");
+        assert!(load_flags(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn save_then_load_round_trips_as_flat_object() {
+        let path = temp_file("roundtrip");
+        let flags = vec![
+            flag("FFlagDebugSkyGray", "true"),
+            flag("DFIntTaskSchedulerTargetFps", "144"),
+            flag("FStringSomething", "hello"),
+        ];
+
+        save_flags(&path, &flags).unwrap();
+
+        let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["FFlagDebugSkyGray"], Value::Bool(true));
+        assert_eq!(on_disk["DFIntTaskSchedulerTargetFps"], Value::from(144));
+        assert_eq!(on_disk["FStringSomething"], Value::String("hello".into()));
+
+        let mut loaded = load_flags(&path).unwrap();
+        loaded.sort_by(|a, b| a.key.cmp(&b.key));
+        let values: Vec<(&str, &str)> = loaded
+            .iter()
+            .map(|f| (f.key.as_str(), f.value.as_str()))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("DFIntTaskSchedulerTargetFps", "144"),
+                ("FFlagDebugSkyGray", "true"),
+                ("FStringSomething", "hello"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unreadable_file_is_backed_up_before_overwrite() {
+        let path = temp_file("corrupt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{ not json").unwrap();
+
+        assert!(load_flags(&path).is_err());
+
+        save_flags(&path, &[flag("FFlagX", "true")]).unwrap();
+
+        let backup = fs::read_to_string(path.with_extension("json.bak")).unwrap();
+        assert_eq!(backup, "{ not json");
+        assert_eq!(load_flags(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn custom_path_wins_over_detection() {
+        let config = AppConfig {
+            flags_path: "/tmp/custom/fflags.json".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_flags_path(&config),
+            PathBuf::from("/tmp/custom/fflags.json")
+        );
+    }
 }

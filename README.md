@@ -5,8 +5,7 @@ Poseidon Client is a Linux desktop launcher and local Roblox configuration manag
 ## Included in this build
 
 - Blue Glass desktop interface and page navigation
-- FastFlags key/value editor with local JSON persistence
-- FastFlags JSON export/reload from the app's config directory
+- FastFlags editor that reads and writes the runtime's own `fflags.json` (Mocktail), with the file auto-detected or set in Settings
 - Runtime executable path and launch-argument settings
 - Runtime process launch using the configured executable
 - Linux RAM usage display using `/proc/meminfo`
@@ -28,7 +27,7 @@ Poseidon Client is a Linux desktop launcher and local Roblox configuration manag
 ## Build and run
 
 ```fish
-cd PoseidonClient
+cd Poseidon-Client
 cargo run
 ```
 
@@ -48,14 +47,30 @@ target/release/poseidon-client
 
 ```text
 ~/.config/poseidon-client/config.json
-~/.config/poseidon-client/fastflags.json
 ```
 
-FastFlags are stored as JSON key/value pairs. The app manages local configuration only; whether a given flag is recognized depends on the Roblox runtime and client version.
+(`$XDG_CONFIG_HOME` is respected if set.)
+
+## FastFlags
+
+FastFlags are edited directly in the runtime's `fflags.json`, a flat JSON object of flag names and values. Every add, update or remove is written immediately; restart the runtime to apply changes.
+
+Poseidon looks for the file in this order:
+
+1. The path set in Settings ("FastFlags file")
+2. `~/.config/mocktail/fflags.json`, if it exists
+3. `~/.var/app/space.bigrat.mocktail/config/mocktail/fflags.json` (Mocktail from Flathub), if it or its Flatpak data directory exists
+4. `~/.config/mocktail/fflags.json`
+
+The resolved path is shown on the FastFlags page. `true`/`false` and numbers are saved as JSON booleans and numbers; anything else is saved as text. If the existing file is not valid JSON, it is copied to `fflags.json.bak` before being replaced.
+
+Roblox only honors FastFlags on its allowlist and silently ignores the rest, so a flag being saved does not mean it takes effect.
 
 ## Runtime setup
 
 Open Runtime Manager or Settings and enter the path to a compatible runtime executable you have obtained from its official project source. Save settings, then use Launch Runtime.
+
+For the Flathub build of Mocktail, set the executable to `flatpak` and the launch arguments to `run space.bigrat.mocktail`.
 
 The launch action starts the executable path you configured. It does not install, verify, or sandbox third-party software.
 
