@@ -1,5 +1,8 @@
-use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
-use iced::{Background, Color, Element, Length, Theme};
+use iced::widget::{
+    Space, button, center, column, container, mouse_area, opaque, row, scrollable, stack, text,
+    text_input,
+};
+use iced::{Background, Color, Element, Length, Task, Theme};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
@@ -156,6 +159,8 @@ struct Poseidon {
     flags_path: PathBuf,
     /// Mocktail as found on this machine, if any.
     detected: Option<LaunchSpec>,
+    /// State of the "Mocktail isn't installed" dialog.
+    install: InstallState,
     flag_key: String,
     flag_value: String,
     runtime_path: String,
@@ -165,8 +170,21 @@ struct Poseidon {
     memory_status: String,
 }
 
+/// What the install dialog is currently showing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstallState {
+    Hidden,
+    /// "Mocktail isn't installed. Install it?"
+    Prompt,
+    Installing,
+    Failed(String),
+}
+
 #[derive(Debug, Clone)]
 enum Message {
+    InstallMocktail,
+    InstallFinished(Result<(), String>),
+    DismissInstall,
     Navigate(Page),
     FlagKeyChanged(String),
     FlagValueChanged(String),
@@ -191,10 +209,19 @@ impl Poseidon {
         let flags_path_input = config.flags_path.clone();
         let memory_status = memory_summary();
 
-        let flags_path = resolve_flags_path(&config);
+        let detected = detect_runtime();
+
+        let flags_path = resolve_flags_path(&config, detected.as_ref());
         let (flags, status) = match load_flags(&flags_path) {
             Ok(flags) => (flags, "System initialized".to_string()),
             Err(e) => (Vec::new(), format!("Could not read FastFlags: {e}")),
+        };
+
+        // Offer to install Mocktail right away if there's nothing to launch.
+        let install = if detected.is_none() && runtime_path.trim().is_empty() {
+            InstallState::Prompt
+        } else {
+            InstallState::Hidden
         };
 
         Self {
@@ -202,7 +229,8 @@ impl Poseidon {
             config,
             flags,
             flags_path,
-            detected: detect_runtime(),
+            detected,
+            install,
             flag_key: String::new(),
             flag_value: String::new(),
             runtime_path,
@@ -210,6 +238,24 @@ impl Poseidon {
             flags_path_input,
             status,
             memory_status,
+        }
+    }
+
+    /// Re-resolves which fflags.json to use (it depends on how Mocktail is
+    /// installed) and loads it. On error the in-memory flags are cleared, so a
+    /// later edit can never be written over a different file's contents.
+    fn reload_flags(&mut self) -> Result<(), String> {
+        self.flags_path = resolve_flags_path(&self.config, self.detected.as_ref());
+
+        match load_flags(&self.flags_path) {
+            Ok(flags) => {
+                self.flags = flags;
+                Ok(())
+            }
+            Err(e) => {
+                self.flags.clear();
+                Err(e)
+            }
         }
     }
 
@@ -252,16 +298,35 @@ fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+/// Where the Flathub build of Mocktail keeps its data and config (inside its sandbox).
+fn flatpak_data_dir() -> Option<PathBuf> {
+    home_dir().map(|home| home.join(".var").join("app").join(MOCKTAIL_FLATPAK_ID))
+}
+
+fn flatpak_flags_path() -> Option<PathBuf> {
+    flatpak_data_dir().map(|root| root.join("config").join("mocktail").join("fflags.json"))
+}
+
 /// Works out which fflags.json the runtime reads.
 ///
-/// Order: the path set in Settings, then an existing native file
-/// (`~/.config/mocktail/fflags.json`), then an existing Flatpak file
-/// (`~/.var/app/space.bigrat.mocktail/config/mocktail/fflags.json`), then the
-/// Flatpak location if Mocktail's Flatpak data dir exists, else the native one.
-fn resolve_flags_path(config: &AppConfig) -> PathBuf {
+/// Order:
+/// 1. The path set in Settings.
+/// 2. The Flatpak location, if Mocktail was detected as a Flatpak (it is the
+///    one that will actually run, and an old native file shouldn't win).
+/// 3. An existing native file (`~/.config/mocktail/fflags.json`).
+/// 4. The Flatpak location if its data directory already exists.
+/// 5. The native location.
+fn resolve_flags_path(config: &AppConfig, detected: Option<&LaunchSpec>) -> PathBuf {
     let custom = config.flags_path.trim();
     if !custom.is_empty() {
         return PathBuf::from(custom);
+    }
+
+    let flatpak = flatpak_flags_path();
+
+    let runs_as_flatpak = detected.is_some_and(|spec| spec.program == "flatpak");
+    if let Some(path) = flatpak.as_ref().filter(|_| runs_as_flatpak) {
+        return path.clone();
     }
 
     let native = xdg_config_home().join("mocktail").join("fflags.json");
@@ -269,16 +334,9 @@ fn resolve_flags_path(config: &AppConfig) -> PathBuf {
         return native;
     }
 
-    if let Some(home) = home_dir() {
-        let flatpak_root = home.join(".var").join("app").join(MOCKTAIL_FLATPAK_ID);
-        let flatpak = flatpak_root
-            .join("config")
-            .join("mocktail")
-            .join("fflags.json");
-
-        if flatpak.exists() || flatpak_root.exists() {
-            return flatpak;
-        }
+    let has_flatpak_data = flatpak_data_dir().is_some_and(|root| root.exists());
+    if let Some(path) = flatpak.filter(|_| has_flatpak_data) {
+        return path;
     }
 
     native
@@ -369,6 +427,93 @@ fn build_launch(
             "Mocktail wasn't found. Install it with: flatpak install flathub {MOCKTAIL_FLATPAK_ID}  (then press Re-detect)"
         )),
     }
+}
+
+// ─────────────────────────────────────────────────────────────
+// MOCKTAIL INSTALL
+// ─────────────────────────────────────────────────────────────
+
+const FLATHUB_REPO_URL: &str = "https://dl.flathub.org/repo/flathub.flatpakrepo";
+
+/// The last few non-empty lines of some command output, for error messages.
+fn tail_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
+}
+
+fn flatpak_available() -> bool {
+    use std::process::Stdio;
+
+    Command::new("flatpak")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Runs `flatpak <args>` to completion and turns a failure into a readable message.
+fn run_flatpak(args: &[&str]) -> Result<(), String> {
+    let output = Command::new("flatpak")
+        .args(args)
+        .output()
+        .map_err(|e| format!("Could not run flatpak: {e}"))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = tail_lines(&stderr, 6);
+
+    Err(format!(
+        "`flatpak {}` failed ({}).\n{detail}",
+        args.join(" "),
+        output.status
+    ))
+}
+
+/// Installs Mocktail from Flathub for the current user (no root needed).
+/// Blocks until it finishes, so call it from a background thread.
+fn install_mocktail() -> Result<(), String> {
+    if !flatpak_available() {
+        return Err(
+            "Flatpak isn't installed. On CachyOS run: sudo pacman -S flatpak, then log out and back in, and try again."
+                .into(),
+        );
+    }
+
+    // Make sure Flathub is available to this user; harmless if it already is.
+    run_flatpak(&[
+        "remote-add",
+        "--user",
+        "--if-not-exists",
+        "flathub",
+        FLATHUB_REPO_URL,
+    ])?;
+
+    run_flatpak(&[
+        "install",
+        "--user",
+        "-y",
+        "--noninteractive",
+        "flathub",
+        MOCKTAIL_FLATPAK_ID,
+    ])
+}
+
+/// `install_mocktail` on its own thread, as a future the UI can await.
+async fn run_install() -> Result<(), String> {
+    let (sender, receiver) = iced::futures::channel::oneshot::channel();
+
+    std::thread::spawn(move || {
+        let _ = sender.send(install_mocktail());
+    });
+
+    receiver
+        .await
+        .unwrap_or_else(|_| Err("The installer stopped unexpectedly.".into()))
 }
 
 /// Turns the text typed in the UI into a typed JSON value:
@@ -517,8 +662,73 @@ fn memory_summary() -> String {
 // APPLICATION LOGIC
 // ─────────────────────────────────────────────────────────────
 
-fn update(state: &mut Poseidon, message: Message) {
+/// Handles the messages that start or finish background work; everything else
+/// is instant and lives in `update_simple`.
+fn update(state: &mut Poseidon, message: Message) -> Task<Message> {
     match message {
+        Message::InstallMocktail => {
+            if state.install == InstallState::Installing {
+                return Task::none();
+            }
+
+            state.install = InstallState::Installing;
+            state.status = "Installing Mocktail from Flathub...".into();
+
+            Task::perform(run_install(), Message::InstallFinished)
+        }
+
+        Message::InstallFinished(result) => {
+            match result {
+                Ok(()) => {
+                    state.detected = detect_runtime();
+
+                    if state.detected.is_some() {
+                        // Mocktail is now a Flatpak, so its flags file may have moved.
+                        let flags = state.reload_flags();
+
+                        state.install = InstallState::Hidden;
+                        state.status = match flags {
+                            Ok(()) => "Mocktail installed. Press Launch to start it.".into(),
+                            Err(e) => format!("Mocktail installed, but FastFlags could not be read: {e}"),
+                        };
+                    } else {
+                        let problem = "The install finished, but Poseidon still can't find Mocktail. Try Re-detect, or log out and back in so Flatpak apps are visible.".to_string();
+
+                        state.status = problem.clone();
+                        state.install = InstallState::Failed(problem);
+                    }
+                }
+                Err(e) => {
+                    state.status = "Mocktail install failed.".into();
+                    state.install = InstallState::Failed(e);
+                }
+            }
+
+            Task::none()
+        }
+
+        Message::DismissInstall => {
+            // The dialog can't be closed while the install is running.
+            if state.install != InstallState::Installing {
+                state.install = InstallState::Hidden;
+            }
+
+            Task::none()
+        }
+
+        other => {
+            update_simple(state, other);
+            Task::none()
+        }
+    }
+}
+
+fn update_simple(state: &mut Poseidon, message: Message) {
+    match message {
+        Message::InstallMocktail | Message::InstallFinished(_) | Message::DismissInstall => {
+            // Handled in `update`.
+        }
+
         Message::Navigate(page) => {
             state.page = page;
         }
@@ -600,19 +810,13 @@ fn update(state: &mut Poseidon, message: Message) {
 
             // The flags file may have changed: re-resolve it and load what is there,
             // so edits never get written over a different file's contents.
-            state.flags_path = resolve_flags_path(&state.config);
+            let flags = state.reload_flags();
 
             state.status = match save_config(&state.config) {
                 Err(e) => format!("Could not save settings: {e}"),
-                Ok(()) => match load_flags(&state.flags_path) {
-                    Ok(flags) => {
-                        state.flags = flags;
-                        "Settings saved.".into()
-                    }
-                    Err(e) => {
-                        state.flags.clear();
-                        format!("Settings saved, but the FastFlags file could not be read: {e}")
-                    }
+                Ok(()) => match flags {
+                    Ok(()) => "Settings saved.".into(),
+                    Err(e) => format!("Settings saved, but the FastFlags file could not be read: {e}"),
                 },
             };
         }
@@ -625,7 +829,9 @@ fn update(state: &mut Poseidon, message: Message) {
             ) {
                 Ok(spec) => spec,
                 Err(e) => {
+                    // Nothing to launch: offer to install Mocktail.
                     state.status = e;
+                    state.install = InstallState::Prompt;
                     return;
                 }
             };
@@ -645,12 +851,18 @@ fn update(state: &mut Poseidon, message: Message) {
         Message::RedetectRuntime => {
             state.detected = detect_runtime();
 
-            state.status = match &state.detected {
-                Some(spec) => format!("Found {}.", spec.label),
-                None => format!(
-                    "Mocktail wasn't found. Install it with: flatpak install flathub {MOCKTAIL_FLATPAK_ID}"
-                ),
+            // How Mocktail is installed decides where its fflags.json is.
+            let flags = state.reload_flags();
+
+            state.status = match (&state.detected, flags) {
+                (_, Err(e)) => format!("Could not read FastFlags: {e}"),
+                (Some(spec), Ok(())) => format!("Found {}.", spec.label),
+                (None, Ok(())) => "Mocktail wasn't found.".into(),
             };
+
+            if state.detected.is_none() && state.runtime_path.trim().is_empty() {
+                state.install = InstallState::Prompt;
+            }
         }
 
         Message::RefreshSystem => {
@@ -1306,7 +1518,7 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
                       .color(WHITE),
 
                       text(
-                          "Poseidon looks for Mocktail from Flathub (space.bigrat.mocktail), then for a `mocktail` program on your PATH. Set a custom executable only to run something else. Poseidon does not download or install anything: if Mocktail is missing, install it from Flathub and press Re-detect."
+                          "Poseidon looks for Mocktail from Flathub (space.bigrat.mocktail), then for a `mocktail` program on your PATH. Set a custom executable only to run something else. If Mocktail is missing, Poseidon offers to install it from Flathub, and only does so when you press Install."
                       )
                       .size(12)
                       .color(MUTED),
@@ -1433,11 +1645,85 @@ fn view(state: &Poseidon) -> Element<'_, Message> {
     .height(Length::Fill);
 
     // Final desktop composition
-    container(row![rail, workspace,].spacing(13).padding(13))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(background_style)
-        .into()
+    let base: Element<'_, Message> =
+        container(row![rail, workspace,].spacing(13).padding(13))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(background_style)
+            .into();
+
+    match install_dialog(state) {
+        Some(dialog) => modal(base, dialog),
+        None => base,
+    }
+}
+
+/// The "Mocktail isn't installed" dialog, or `None` when it should be hidden.
+fn install_dialog(state: &Poseidon) -> Option<Element<'_, Message>> {
+    let (title, body, buttons): (&str, String, Element<'_, Message>) = match &state.install {
+        InstallState::Hidden => return None,
+
+        InstallState::Prompt => (
+            "Mocktail isn't installed",
+            format!(
+                "Poseidon needs Mocktail to run Roblox on Linux, and it wasn't found on this computer.\n\nInstall it now from Flathub? This runs:\n\nflatpak install --user flathub {MOCKTAIL_FLATPAK_ID}\n\nIt downloads the app, which can take a few minutes."
+            ),
+            row![
+                primary_button("Install Mocktail", Message::InstallMocktail),
+                action_button("Not now", Message::DismissInstall),
+            ]
+            .spacing(11)
+            .into(),
+        ),
+
+        InstallState::Installing => (
+            "Installing Mocktail...",
+            "Downloading from Flathub. This can take a few minutes, so keep Poseidon open until it finishes.".into(),
+            Space::new().height(0).into(),
+        ),
+
+        InstallState::Failed(error) => (
+            "Couldn't install Mocktail",
+            error.clone(),
+            row![
+                primary_button("Try again", Message::InstallMocktail),
+                action_button("Close", Message::DismissInstall),
+            ]
+            .spacing(11)
+            .into(),
+        ),
+    };
+
+    Some(
+        container(
+            column![
+                text(title).size(20).color(WHITE),
+                text(body).size(12).color(MUTED),
+                buttons,
+            ]
+            .spacing(16),
+        )
+        .padding(26)
+        .width(480)
+        .style(hero_style)
+        .into(),
+    )
+}
+
+/// Draws `dialog` centered over `base`, dimming everything behind it.
+/// Clicking the dimmed area closes the dialog (ignored while installing).
+fn modal<'a>(base: Element<'a, Message>, dialog: Element<'a, Message>) -> Element<'a, Message> {
+    stack![
+        base,
+        opaque(
+            mouse_area(center(opaque(dialog)).style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(0, 0, 0, 0.72))),
+                ..Default::default()
+            }))
+            .on_press(Message::DismissInstall)
+        )
+    ]
+    .into()
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -1587,8 +1873,71 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_flags_path(&config),
+            resolve_flags_path(&config, Some(&flatpak_spec())),
             PathBuf::from("/tmp/custom/fflags.json")
         );
+    }
+
+    #[test]
+    fn flatpak_runtime_uses_the_flatpak_flags_file() {
+        // Needs $HOME to build the path; skip quietly if it isn't set.
+        if home_dir().is_none() {
+            return;
+        }
+
+        let path = resolve_flags_path(&AppConfig::default(), Some(&flatpak_spec()));
+
+        assert!(path.ends_with(".var/app/space.bigrat.mocktail/config/mocktail/fflags.json"));
+    }
+
+    #[test]
+    fn tail_lines_keeps_the_last_non_empty_lines() {
+        let text = "one\n\ntwo\nthree\n\nfour\n";
+
+        assert_eq!(tail_lines(text, 2), "three\nfour");
+        assert_eq!(tail_lines(text, 10), "one\ntwo\nthree\nfour");
+        assert_eq!(tail_lines("", 3), "");
+    }
+
+    #[test]
+    fn install_dialog_can_be_dismissed_unless_installing() {
+        let mut state = Poseidon::new();
+
+        state.install = InstallState::Prompt;
+        let _ = update(&mut state, Message::DismissInstall);
+        assert_eq!(state.install, InstallState::Hidden);
+
+        state.install = InstallState::Installing;
+        let _ = update(&mut state, Message::DismissInstall);
+        assert_eq!(state.install, InstallState::Installing);
+
+        state.install = InstallState::Failed("boom".into());
+        let _ = update(&mut state, Message::DismissInstall);
+        assert_eq!(state.install, InstallState::Hidden);
+    }
+
+    #[test]
+    fn failed_install_shows_the_error_and_allows_retry() {
+        let mut state = Poseidon::new();
+        state.install = InstallState::Installing;
+
+        let _ = update(
+            &mut state,
+            Message::InstallFinished(Err("no network".into())),
+        );
+
+        assert_eq!(state.install, InstallState::Failed("no network".into()));
+    }
+
+    #[test]
+    fn launching_with_nothing_installed_opens_the_prompt() {
+        let mut state = Poseidon::new();
+        state.detected = None;
+        state.runtime_path.clear();
+        state.install = InstallState::Hidden;
+
+        let _ = update(&mut state, Message::LaunchRuntime);
+
+        assert_eq!(state.install, InstallState::Prompt);
     }
 }

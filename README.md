@@ -7,6 +7,7 @@ Poseidon Client is a Linux desktop launcher and local Roblox configuration manag
 - Blue Glass desktop interface and page navigation
 - FastFlags editor that reads and writes the runtime's own `fflags.json` (Mocktail), with the file auto-detected or set in Settings
 - Automatic Mocktail detection (Flathub or `PATH`) and one-click launch, with an optional custom executable and launch arguments
+- A prompt that installs Mocktail from Flathub for you if it's missing
 - Linux RAM usage display using `/proc/meminfo`
 - Local settings persistence
 
@@ -57,9 +58,10 @@ FastFlags are edited directly in the runtime's `fflags.json`, a flat JSON object
 Poseidon looks for the file in this order:
 
 1. The path set in Settings ("FastFlags file")
-2. `~/.config/mocktail/fflags.json`, if it exists
-3. `~/.var/app/space.bigrat.mocktail/config/mocktail/fflags.json` (Mocktail from Flathub), if it or its Flatpak data directory exists
-4. `~/.config/mocktail/fflags.json`
+2. `~/.var/app/space.bigrat.mocktail/config/mocktail/fflags.json`, if Mocktail was detected as the Flathub build (that is the copy that actually runs)
+3. `~/.config/mocktail/fflags.json`, if it exists
+4. The Flathub path above, if Mocktail's Flatpak data directory exists
+5. `~/.config/mocktail/fflags.json`
 
 The resolved path is shown on the FastFlags page. `true`/`false` and numbers are saved as JSON booleans and numbers; anything else is saved as text. If the existing file is not valid JSON, it is copied to `fflags.json.bak` before being replaced.
 
@@ -72,17 +74,18 @@ Nothing to configure: on startup Poseidon looks for Mocktail and launches it for
 1. Mocktail from Flathub (`space.bigrat.mocktail`), found with `flatpak info`
 2. A `mocktail` executable on your `PATH`
 
-If neither is found, install it and press **Re-detect** in Runtime Manager:
+If neither is found, a dialog offers to install it. Pressing **Install Mocktail** runs, in the background:
 
 ```fish
-flatpak install flathub space.bigrat.mocktail
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user -y --noninteractive flathub space.bigrat.mocktail
 ```
+
+This needs Flatpak itself (`sudo pacman -S flatpak` on CachyOS/Arch) and no root access. If you press **Not now**, you can install it yourself and press **Re-detect** in Runtime Manager. Launching with nothing installed brings the dialog back.
 
 To run something else, enter a custom executable in Runtime Manager or Settings. A custom path always wins over auto-detection. Launch arguments are added after the command in both cases.
 
-Poseidon never downloads or installs software itself, and it does not verify or sandbox what it launches.
-
-The launch action starts the executable path you configured. It does not install, verify, or sandbox third-party software.
+Poseidon installs software only when you press **Install Mocktail** in that dialog, and only the Flathub package above. It does not verify or sandbox what it launches.
 
 ## License
 
